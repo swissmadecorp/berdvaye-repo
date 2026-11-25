@@ -205,7 +205,7 @@ Invoiced
 
         PDF::setHeaderCallback(function($pdf){
             // Logo
-            $image_file = public_path('/images/berdvaye-logo-pdf.jpg');
+            $image_file = public_path('/images/berdvaye-logo-pdf.png');
             $pdf->Image($image_file, 14, 10, 35, '', 'JPG', '', 'T', false, 300, '', false, false, 0, false, false, false);
             // Set font
             //$pdf->SetFont('helvetica', 'T', 10);
