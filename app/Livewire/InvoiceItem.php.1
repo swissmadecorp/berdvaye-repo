@@ -60,6 +60,7 @@ class InvoiceItem extends Component
         's_zip' => '',
         'b_email' => '',
         'method' => '',
+        'is_commercial' => false,
     ];
     public $bstates = [];
     public $sstates = [];
@@ -105,6 +106,14 @@ class InvoiceItem extends Component
         $this->selectedSState = 3956;
     }
 
+    #[On('open-payment-invoice')]
+    public function openPaymentInvoice(int $id, string $tab = 'customer-info'): void
+    {
+        $this->clearFields();
+        $this->loadInvoice($id);
+        $this->dispatch('payment-invoice-ready', tab: $tab === 'payments' ? 'payments' : 'customer-info');
+    }
+
     #[On('load-invoice')]
     public function loadInvoice($id) {
         $this->invoiceId = $id;
@@ -117,6 +126,7 @@ class InvoiceItem extends Component
 
         if ($invoice) {
             $this->customer = $invoice->toArray();
+            $this->customer['is_commercial'] = (bool) $invoice->is_commercial;
 
             $this->selectedBCountry = $this->customer['b_country'];
             $this->selectedSCountry = $this->customer['s_country'];
@@ -155,6 +165,7 @@ class InvoiceItem extends Component
                 $item = ['op_id'=>$product->pivot->id,'id'=>$product->pivot->product_id,'image'=>$image,
                     'product_name'=> !$product->pivot->product_name ? $product->p_model : $product->pivot->product_name,
                     'qty'=>$product->pivot->qty,'original_qty'=>$product->pivot->qty,'price'=>$product->pivot->price,
+                    'commercial_price'=>(float) $product->pivot->commercial_price === 0.0 ? '' : $product->pivot->commercial_price,
                     'msg'=>'','cost'=>$cost,'isReturned' =>  $isReturned,
                     'serial'=>$product->pivot->serial];
 
@@ -278,6 +289,12 @@ class InvoiceItem extends Component
         $this->hideSlider = $hide;
     }
 
+    public function updatedCustomerIsCommercial($value) {
+        $this->customer['is_commercial'] = (bool) $value;
+
+        $this->calculateTotalPrice();
+    }
+
     public function deletePayment($id) {
         $payment = Payment::find($id);
         $payment->delete();
@@ -352,11 +369,21 @@ class InvoiceItem extends Component
         } else {
             $this->resetValidation();
 
-            foreach ($this->items as $index => $item) {
-                if ($item['id'] && !$item['price']) {
-                    $this->dispatch('itemMsg', "One or more items don't have a price set.");
-                    $this->addError("items.{$index}.price",'Price cannot be empty');
-                    return;
+            if ($this->customer['is_commercial'] ?? false) {
+                foreach ($this->items as $index => $item) {
+                    if (!isset($item['commercial_price']) || $item['commercial_price'] === '') {
+                        $this->dispatch('itemMsg', "One or more items don't have a commercial price set.");
+                        $this->addError("items.{$index}.commercial_price",'Commercial price cannot be empty');
+                        return;
+                    }
+                }
+            } else {
+                foreach ($this->items as $index => $item) {
+                    if ($item['id'] && !$item['price']) {
+                        $this->dispatch('itemMsg', "One or more items don't have a price set.");
+                        $this->addError("items.{$index}.price",'Price cannot be empty');
+                        return;
+                    }
                 }
             }
 
@@ -453,6 +480,7 @@ class InvoiceItem extends Component
                     $price = $item['price'];
                     $product_name = $item['product_name'];
                     $retail = $item['cost'];
+                    $commercial_price = ($item['commercial_price'] ?? '') === '' ? 0 : $item['commercial_price'];
 
                     if (!$product_name)
                         $product_name = "Miscellaneous";
@@ -475,11 +503,12 @@ class InvoiceItem extends Component
 
                             $product_array = [
                                 'qty' => $qty,
-                                'price' => $price,
                                 'img_name' => $img_name,
                                 'serial' => $serial,
                                 'product_name' => $product_name,
-                                'retail' => $retail
+                                'retail' => $retail,
+                                'price' => $price,
+                                'commercial_price' => $commercial_price,
                             ];
 
                             $order->products()->attach($product->id, $product_array);
@@ -528,10 +557,11 @@ class InvoiceItem extends Component
                             ->update([
                                 'qty' => $qty,
                                 'price' => $price,
+                                'commercial_price' => $commercial_price,
                                 'retail' => $retail == 0 ? $product->retailvalue() : $retail,
                                 'serial' => $serial,
                                 'product_name' => $product_name,
-                                'img_name' => $img_name
+                                'img_name' => $img_name,
                         ]);
 
                         $method = $this->customer['method'];
@@ -635,13 +665,15 @@ class InvoiceItem extends Component
 
             $status = $this->invoiceStatusAfterSave($order, $paidAmount, (float) $total);
 
-            $order->update([
+            $order->fill([
                 'subtotal' => $this->totalPrice,
                 'total' => $total,
                 'taxable' => $tax,
                 'freight' => $freight,
                 'status' => $status
             ]);
+            $order->is_commercial = (bool) ($this->customer['is_commercial'] ?? false);
+            $order->save();
 
             // eBayEndItem::dispatch($product_ids);
 
@@ -1175,7 +1207,8 @@ class InvoiceItem extends Component
                         $qty = 0;
                     else $qty = $item['qty'];
 
-                    $price = preg_replace('/[\$,]/', '', $item['price']);
+                    $priceField = ($this->customer['is_commercial'] ?? false) ? 'commercial_price' : 'price';
+                    $price = preg_replace('/[\$,]/', '', (string) ($item[$priceField] ?? 0));
 
                     if ($price)
                         $p = ($price*$qty);
@@ -1264,7 +1297,7 @@ class InvoiceItem extends Component
             $index = $matches[1];
             $property = $matches[2];
 
-            if ($property == 'price' || $property == 'qty') {
+            if ($property == 'price' || $property == 'commercial_price' || $property == 'qty') {
 
                 $this->calculateTotalPrice();
 
@@ -1372,6 +1405,7 @@ class InvoiceItem extends Component
                         'id' => $this->newProductId,
                         'product_name' => $product->retail->model_name,
                         'price' => $product->retail->p_retail / 2,
+                        'commercial_price' => '',
                         'cost' => number_format($product->retail->p_retail,0,'',''),
                         'image' => $image,
                         'onhand' => $onhand,
