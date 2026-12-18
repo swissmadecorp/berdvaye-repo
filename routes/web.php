@@ -82,15 +82,6 @@ Route::group(['middleware' => 'web','throttle:60,1'], function () {
     Route::post('addtocart/{id?}','App\Http\Controllers\CartController@addToCart')->name('add.to.cart');
 });
 
-Route::get('/session-debug', function () {
-    return [
-        'server'     => gethostname(),
-        'session_id' => session()->getId(),
-        'user_id'    => auth()->id(),
-        'key_hash'   => substr(md5(config('app.key')), 0, 8),
-    ];
-})->middleware(['web', 'auth']);
-
 Route::get('/', function()
 {
     if (isset($_SERVER["HTTP_REFERER"])) {
