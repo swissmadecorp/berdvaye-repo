@@ -392,6 +392,11 @@ class InvoiceItem extends Component
                 $this->messages
             );
 
+            // Safety net: never save a new invoice with a 0 total when its items have prices.
+            if (!(float) $this->totalPrice || !array_key_exists('tax', $this->customer ?? [])) {
+                $this->calculateTotalPrice();
+            }
+
             $this->customer['cgroup'] = $this->customerGroupId;
 
             $created_at = isset($this->customer['created_at']) ? $this->customer['created_at'] : '';
@@ -1058,11 +1063,15 @@ class InvoiceItem extends Component
 
             $item = ['op_id'=>0,'id'=>$product->id,'image'=>$product->image(),
                 'product_name'=>$product->retail->model_name, 'qty'=>1,'price'=>$product->retail->p_retail / 2,
+                'commercial_price'=>'',
                 'onhand'=>$product->p_qty,'msg'=>'','cost'=>number_format($product->retail->p_retail,0,'',''),'serial'=>$product->p_serial];
 
             $this->addItem($item);
         }
 
+        // addItem() with a prefilled item does not recalculate, so the
+        // subtotal/grand total would stay at 0 until a price or qty was edited.
+        $this->calculateTotalPrice();
     }
 
     public function setCustomerInfo($value) {

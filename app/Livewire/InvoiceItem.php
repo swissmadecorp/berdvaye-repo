@@ -16,6 +16,7 @@ use App\Jobs\eBayEndItem;
 use App\Models\Payment;
 use Livewire\Attributes\On;
 use Livewire\Attributes\Computed;
+use Livewire\Attributes\Locked;
 use Livewire\Attributes\Validate;
 use Livewire\WithPagination;
 use App\Services\UspsService;
@@ -96,6 +97,22 @@ class InvoiceItem extends Component
     public $paymentAmount;
     public $paymentRef;
 
+    // Large check spread over several open invoices
+    public bool $showOverpaymentModal = false;
+    #[Locked]
+    public array $openInvoiceOptions = [];
+    public $selectedOverpaymentInvoiceId;
+    #[Locked]
+    public $pendingPaymentAmount;
+    #[Locked]
+    public $pendingPaymentRef;
+    #[Locked]
+    public $pendingCurrentAmount = 0;
+    #[Locked]
+    public $pendingOverpaymentAmount = 0;
+    #[Locked]
+    public bool $allocatingRemainderOnly = false;
+
     protected $oldItemValue;
 
     #[On('create-new')]
@@ -116,6 +133,7 @@ class InvoiceItem extends Component
 
     #[On('load-invoice')]
     public function loadInvoice($id) {
+        $this->resetPendingPayment();
         $this->invoiceId = $id;
         $this->invoice = Order::with('products')->find($id);
 
@@ -248,7 +266,7 @@ class InvoiceItem extends Component
 
     public function savePayment($totalLeft) {
         $this->paymentAmount = preg_replace('/[^0-9.\-]/', '', (string) $this->paymentAmount);
-        $totalLeft = (float) preg_replace('/[^0-9.\-]/', '', (string) $totalLeft);
+        $totalLeft = round((float) preg_replace('/[^0-9.\-]/', '', (string) $totalLeft), 2);
 
         $this->validate([
             'paymentAmount' => 'required|numeric|gt:0',
@@ -260,8 +278,39 @@ class InvoiceItem extends Component
             'paymentRef.required' => 'Payment Reference is required.',
         ]);
 
-        $applyAmount = min((float) $this->paymentAmount, $totalLeft);
         $order = $this->invoice ?: Order::findOrFail($this->invoiceId);
+        $amountReceived = round((float) $this->paymentAmount, 2);
+
+        if ($totalLeft <= 0) {
+            $this->addError('paymentAmount', 'This invoice has already been paid in full.');
+            return;
+        }
+
+        // A large check: more than this invoice owes. Offer the customer's other open invoices.
+        $overpayment = round($amountReceived - $totalLeft, 2);
+        if (! $this->isCreditApplied && $overpayment > 0) {
+            $options = $this->getOpenInvoiceOptions($this->customerId, $order->id);
+
+            $this->pendingPaymentAmount = $amountReceived;
+            $this->pendingPaymentRef = trim($this->paymentRef);
+            $this->pendingCurrentAmount = $totalLeft;
+            $this->pendingOverpaymentAmount = $overpayment;
+            $this->allocatingRemainderOnly = false;
+
+            if (count($options) > 0) {
+                $this->openInvoiceOptions = $options;
+                $this->selectedOverpaymentInvoiceId = null;
+                $this->resetValidation('selectedOverpaymentInvoiceId');
+                $this->showOverpaymentModal = true;
+                return;
+            }
+
+            // No other open invoices: pay this one in full and keep the rest as credit.
+            $this->finalizePendingPayment();
+            return;
+        }
+
+        $applyAmount = min($amountReceived, $totalLeft);
 
         Payment::create([
             'amount' => $applyAmount,
@@ -284,6 +333,194 @@ class InvoiceItem extends Component
 
     }
 
+    public function applyOverpaymentToInvoice() {
+        if (! $this->showOverpaymentModal) {
+            return;
+        }
+
+        $this->validate([
+            'selectedOverpaymentInvoiceId' => ['required', 'integer'],
+        ], [
+            'selectedOverpaymentInvoiceId.required' => 'Select an invoice for the remaining payment.',
+        ]);
+
+        $this->finalizePendingPayment((int) $this->selectedOverpaymentInvoiceId);
+    }
+
+    public function cancelPendingPayment() {
+        // Part of the check was already applied: whatever is left becomes customer credit.
+        if ($this->allocatingRemainderOnly && (float) $this->pendingOverpaymentAmount > 0) {
+            $amount = round((float) $this->pendingOverpaymentAmount, 2);
+            \DB::transaction(fn () => $this->addCustomerCredit($this->customerId, $amount, $this->pendingPaymentRef));
+
+            $this->dispatch('display-message', [
+                'msg' => '$'.number_format($amount, 2).' was saved as customer credit.',
+                'hide' => 0,
+            ]);
+        }
+
+        $this->resetPendingPayment();
+    }
+
+    private function finalizePendingPayment(?int $targetInvoiceId = null): void {
+        $result = \DB::transaction(function () use ($targetInvoiceId) {
+            $order = Order::lockForUpdate()->findOrFail($this->invoiceId);
+            $customerId = $this->customerId;
+            $ref = $this->pendingPaymentRef;
+            $remaining = round((float) $this->pendingOverpaymentAmount, 2);
+            $currentApplied = 0;
+
+            if (! $this->allocatingRemainderOnly) {
+                $currentApplied = round((float) $this->pendingCurrentAmount, 2);
+                $remaining = max(0, round((float) $this->pendingPaymentAmount - $currentApplied, 2));
+            }
+
+            $target = null;
+            $targetOwed = 0;
+            $otherApplied = 0;
+
+            if ($targetInvoiceId && $remaining > 0) {
+                $target = Order::with('payments')->lockForUpdate()->find($targetInvoiceId);
+                $belongsToCustomer = \DB::table('customer_order')
+                    ->where('customer_id', $customerId)
+                    ->where('order_id', $targetInvoiceId)
+                    ->exists();
+
+                if (! $target || ! $belongsToCustomer || $target->id === $order->id
+                    || $target->method !== 'Invoice' || ! in_array($target->status, [0, null], false)) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'selectedOverpaymentInvoiceId' => 'That invoice is no longer available for payment.',
+                    ]);
+                }
+
+                $targetOwed = max(0, round((float) $target->total - (float) $target->payments->sum('amount'), 2));
+                $otherApplied = min($remaining, $targetOwed);
+
+                if ($otherApplied <= 0) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'selectedOverpaymentInvoiceId' => 'That invoice has already been paid in full.',
+                    ]);
+                }
+            }
+
+            if ($currentApplied > 0) {
+                Payment::create(['amount' => $currentApplied, 'ref' => $ref, 'order_id' => $order->id]);
+
+                if ((float) Payment::where('order_id', $order->id)->sum('amount') >= (float) $order->total) {
+                    $order->update(['status' => 1]);
+                }
+            }
+
+            if ($target && $otherApplied > 0) {
+                Payment::create(['amount' => $otherApplied, 'ref' => $ref, 'order_id' => $target->id]);
+
+                if ($otherApplied >= $targetOwed) {
+                    $target->update(['status' => 1]);
+                }
+
+                $remaining = max(0, round($remaining - $otherApplied, 2));
+            }
+
+            $nextOptions = $remaining > 0 ? $this->getOpenInvoiceOptions($customerId, $order->id) : [];
+
+            if ($remaining > 0 && count($nextOptions) === 0) {
+                $this->addCustomerCredit($customerId, $remaining, $ref);
+            }
+
+            return compact('currentApplied', 'otherApplied', 'remaining', 'nextOptions');
+        });
+
+        $this->invoice = Order::with(['products', 'payments', 'customers'])->findOrFail($this->invoiceId);
+        $this->calculateTotalOwed();
+        $this->refreshCreditAmount();
+
+        $messages = [];
+        if ($result['currentApplied'] > 0) {
+            $messages[] = '$'.number_format($result['currentApplied'], 2).' was applied to invoice #'.$this->invoiceId.'.';
+        }
+        if ($result['otherApplied'] > 0) {
+            $messages[] = '$'.number_format($result['otherApplied'], 2).' was applied to invoice #'.$targetInvoiceId.'.';
+        }
+
+        // Money is still left and there are more open invoices: keep the popup open for the next one.
+        if ($result['remaining'] > 0 && count($result['nextOptions']) > 0) {
+            $this->pendingPaymentAmount = $result['remaining'];
+            $this->pendingOverpaymentAmount = $result['remaining'];
+            $this->openInvoiceOptions = $result['nextOptions'];
+            $this->selectedOverpaymentInvoiceId = null;
+            $this->allocatingRemainderOnly = true;
+            $this->showOverpaymentModal = true;
+            $this->reset('paymentAmount', 'paymentRef', 'isCreditApplied');
+            $this->dispatch('display-message', ['msg' => implode(' ', $messages), 'hide' => 0]);
+            return;
+        }
+
+        if ($result['remaining'] > 0) {
+            $messages[] = '$'.number_format($result['remaining'], 2).' was saved as customer credit.';
+        }
+
+        $this->resetPendingPayment();
+        $this->dispatch('display-message', ['msg' => implode(' ', $messages), 'hide' => 0]);
+    }
+
+    private function resetPendingPayment(): void {
+        $this->reset('paymentAmount', 'paymentRef', 'isCreditApplied', 'showOverpaymentModal', 'openInvoiceOptions',
+            'selectedOverpaymentInvoiceId', 'pendingPaymentAmount', 'pendingPaymentRef', 'pendingCurrentAmount',
+            'pendingOverpaymentAmount', 'allocatingRemainderOnly');
+        $this->resetValidation('selectedOverpaymentInvoiceId');
+    }
+
+    /** The customer's other unpaid invoices, oldest first. */
+    private function getOpenInvoiceOptions(int $customerId, int $excludeOrderId): array {
+        $orderIds = \DB::table('customer_order')
+            ->where('customer_id', $customerId)
+            ->where('order_id', '<>', $excludeOrderId)
+            ->pluck('order_id');
+
+        return Order::with('payments')
+            ->whereIn('id', $orderIds)
+            ->where('method', 'Invoice')
+            ->where(fn ($q) => $q->where('status', 0)->orWhereNull('status'))
+            ->oldest('created_at')
+            ->get()
+            ->map(fn ($order) => [
+                'id' => $order->id,
+                'date' => $order->created_at?->format('m/d/Y'),
+                'company' => $order->b_company,
+                'po' => $order->po,
+                'total' => round((float) $order->total, 2),
+                'balance' => max(0, round((float) $order->total - (float) $order->payments->sum('amount'), 2)),
+            ])
+            ->filter(fn ($order) => $order['balance'] > 0)
+            ->values()
+            ->all();
+    }
+
+    private function addCustomerCredit(int $customerId, float $amount, ?string $ref = null): Credit {
+        return Credit::addForCustomer($customerId, $amount, $ref);
+    }
+
+    public function deleteCustomerCredit(): void {
+        if (! auth()->user()?->hasAnyRole(['superadmin', 'administrator'])) {
+            abort(403);
+        }
+
+        if (! $this->customerId) {
+            return;
+        }
+
+        $deleted = round((float) Credit::where('customer_id', $this->customerId)->sum('amount'), 2);
+        Credit::where('customer_id', $this->customerId)->delete();
+
+        $this->reset('isCreditApplied');
+        $this->refreshCreditAmount();
+        $this->dispatch('display-message', ['msg' => 'Customer credit of $'.number_format($deleted, 2).' was deleted.', 'hide' => 0]);
+    }
+
+    private function refreshCreditAmount(): void {
+        $this->creditAmount = (float) (Credit::where('customer_id', $this->customerId)->orderBy('id', 'desc')->value('amount') ?? 0);
+    }
+
     #[On('hide-slider')]
     public function hideslider($hide=1) {
         $this->hideSlider = $hide;
@@ -297,13 +534,21 @@ class InvoiceItem extends Component
 
     public function deletePayment($id) {
         $payment = Payment::find($id);
-        $payment->delete();
+        if (! $payment) {
+            return;
+        }
 
-        Order::find($payment->order_id)->update(['status' => 0]);
+        $credited = Credit::refundPaymentToCredit($payment);
 
+        $this->invoice = Order::with(['products', 'payments', 'customers'])->find($this->invoiceId) ?? $this->invoice;
         $this->calculateTotalOwed();
-        // $this->clearFields();
-        $this->dispatch('display-message',['msg'=>'Payment has been successfully deleted!','hide' => 0]); // false mean don't close the window
+        $this->refreshCreditAmount();
+
+        $msg = 'Payment has been successfully deleted!';
+        if ($credited > 0) {
+            $msg .= ' $'.number_format($credited, 2).' was added back to the customer\'s credit.';
+        }
+        $this->dispatch('display-message',['msg'=>$msg,'hide' => 0]); // false mean don't close the window
     }
 
     private function removeFromInventoryAdjuster($id) {

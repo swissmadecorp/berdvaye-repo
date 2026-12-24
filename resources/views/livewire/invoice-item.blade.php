@@ -107,7 +107,17 @@
                             </ul>
                         </div>
 
-                        <div x-data="{creditAmount: @entangle('creditAmount')}" :class="creditAmount==0 ? 'hidden' : 'block'" class="bg-gray-800 fixed items-center justify-center m-1 p-2 left-1/2 -translate-x-1/2 top-0 rounded-lg text-lg text-red-400 z-10">This customer has a credit of {{'$'. number_format($creditAmount,2)}}</div>
+                        <div x-data="{creditAmount: @entangle('creditAmount')}" :class="creditAmount==0 ? 'hidden' : 'block'" class="bg-gray-800 fixed items-center justify-center m-1 p-2 left-1/2 -translate-x-1/2 top-0 rounded-lg text-lg text-red-400 z-10">
+                            <span class="inline-flex items-center gap-3">
+                                This customer has a credit of {{'$'. number_format($creditAmount,2)}}
+                                @role('superadmin|administrator')
+                                <button type="button" title="Delete this credit"
+                                    wire:click.prevent="deleteCustomerCredit"
+                                    wire:confirm="Delete this customer's credit of {{'$'. number_format($creditAmount,2)}}? This cannot be undone."
+                                    class="rounded border border-red-400 px-2 py-0.5 text-sm text-red-300 hover:bg-red-500 hover:text-white">Delete</button>
+                                @endrole
+                            </span>
+                        </div>
                         <div x-data="{ newItemId: null }" x-init="$wire.on('itemadded', id => { newItemId = id; $nextTick(() => {
                                 let elements = document.querySelectorAll(`[data-id='${newItemId}'][data-name='price']`);
                                 if (elements.length > 0) {
@@ -559,6 +569,57 @@
             </div>
         </div>
     </div>
+
+    @if ($showOverpaymentModal)
+    <div class="fixed inset-0 flex items-center justify-center bg-black/50 p-4" style="z-index: 99999;" wire:key="overpayment-modal">
+        <div class="max-w-2xl rounded-xl bg-white shadow-2xl dark:bg-gray-800" role="dialog" aria-modal="true" aria-labelledby="overpayment-title">
+            <div class="border-b border-gray-200 p-5 dark:border-gray-700">
+                <h2 id="overpayment-title" class="text-xl font-bold text-gray-900 dark:text-white">Apply remaining ${{ number_format($pendingOverpaymentAmount, 2) }}</h2>
+                <p class="mt-1 text-sm text-gray-600 dark:text-gray-300">
+                    @if ($allocatingRemainderOnly)
+                        There is still money left from this check. Select the next invoice to apply it to.
+                    @else
+                        ${{ number_format($pendingCurrentAmount, 2) }} will pay off invoice #{{ $invoiceId }}. This customer has other open invoices &mdash; select one for the remaining amount.
+                    @endif
+                </p>
+            </div>
+
+            <div class="max-h-96 space-y-3 overflow-y-auto p-5">
+                @foreach ($openInvoiceOptions as $openInvoice)
+                <label wire:key="open-invoice-{{ $openInvoice['id'] }}" class="flex cursor-pointer items-center gap-4 rounded-lg border border-gray-200 p-4 hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-700">
+                    <input type="radio" wire:model="selectedOverpaymentInvoiceId" value="{{ $openInvoice['id'] }}" class="h-4 w-4 border-gray-300 text-blue-600 focus:ring-blue-500">
+                    <span class="flex-1">
+                        <span class="block font-semibold text-gray-900 dark:text-white">Invoice #{{ $openInvoice['id'] }}</span>
+                        <span class="block text-sm text-gray-600 dark:text-gray-300">{{ $openInvoice['company'] ?: 'Customer invoice' }} - {{ $openInvoice['date'] }}@if ($openInvoice['po']) - PO {{ $openInvoice['po'] }}@endif</span>
+                    </span>
+                    <span class="text-right">
+                        <span class="block text-xs uppercase text-gray-500">Balance due</span>
+                        <span class="block font-bold text-gray-900 dark:text-white">${{ number_format($openInvoice['balance'], 2) }}</span>
+                        @if ($pendingOverpaymentAmount >= $openInvoice['balance'])
+                        <span class="block text-xs text-emerald-700 dark:text-emerald-300">Pays in full</span>
+                        @else
+                        <span class="block text-xs text-amber-700 dark:text-amber-300">Partial: ${{ number_format($pendingOverpaymentAmount, 2) }}</span>
+                        @endif
+                    </span>
+                </label>
+                @endforeach
+
+                @error('selectedOverpaymentInvoiceId')
+                <div class="text-sm text-red-600">{{ $message }}</div>
+                @enderror
+            </div>
+
+            <div class="flex flex-col-reverse gap-3 border-t border-gray-200 p-5 sm:flex-row sm:justify-end dark:border-gray-700">
+                <button type="button" wire:click="cancelPendingPayment" class="rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700">
+                    {{ $allocatingRemainderOnly ? 'Save remainder as credit' : 'Cancel payment' }}
+                </button>
+                <button type="button" wire:click="applyOverpaymentToInvoice" wire:loading.attr="disabled" wire:target="applyOverpaymentToInvoice" class="rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-50">
+                    Apply to selected invoice
+                </button>
+            </div>
+        </div>
+    </div>
+    @endif
 
 @script
     <script>

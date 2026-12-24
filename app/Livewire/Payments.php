@@ -62,10 +62,13 @@ class Payments extends Component
 
     public function deletePayment($id) {
         $payment = Payment::find($id);
-        $payment->delete();
+        if (! $payment) {
+            return;
+        }
 
-        Order::find($payment->order_id)->update(['status' => 0]);
+        $credited = \App\Models\Credit::refundPaymentToCredit($payment);
 
-        request()->session()->flash('message', "Successfully deleted payment!");
+        request()->session()->flash('message', "Successfully deleted payment!"
+            .($credited > 0 ? ' $'.number_format($credited, 2)." was added back to the customer's credit." : ''));
     }
 }
